@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build-hadoop-native:
-    runs-on: windows-latest
+    runs-on: windows-2022
 
     steps:
       - name: Enable Git long paths
@@ -44,13 +44,13 @@ jobs:
         with:
           path: ~/.m2/repository
           key: windows-x64-maven-${{ hashFiles('hadoop-src/**/pom.xml') }}
-          restore-keys: windows-x64-maven-
+          restore-keys: |
+            windows-x64-maven-
 
       - name: Configure MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-          vsversion: '2022'
 
       - name: Set environment
         shell: pwsh
