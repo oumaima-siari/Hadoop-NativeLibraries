@@ -1,139 +1,68 @@
+
 name: Build Hadoop Windows Native Libraries
 
 on:
   workflow_dispatch:
     inputs:
       hadoop_version:
-        description: 'Hadoop version to build (e.g., 3.4.2, 3.4.2)'
+        description: 'Hadoop version'
         required: true
-        default: '3.4.2'
+        default: '3.2.4'
         type: string
-      architecture:
-        description: 'Target architecture (x64, x86, or both)'
-        required: true
-        default: 'both'
-        type: choice
-        options:
-          - both
-          - x64
-          - x86
-  push:
-    branches:
-      - main
-    paths:
-      - '.github/workflows/build-hadoop-windows.yml'
-      - 'scripts/**'
+
 permissions:
-  contents: write  # 允许创建和修改Release
+  contents: read
+
 jobs:
   build-hadoop-native:
     runs-on: windows-latest
-    strategy:
-      matrix:
-        arch: [x64, x86]
-        include:
-          - arch: x64
-            platform_name: win64
-          - arch: x86
-            platform_name: win32
 
     steps:
-      - name: Check if build should run
-        id: should_build
-        shell: pwsh
-        run: |
-          $shouldBuild = $false
-
-          # Always build on push events
-          if ("${{ github.event_name }}" -eq "push") {
-            $shouldBuild = $true
-          }
-          # For workflow_dispatch, check architecture input
-          elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $arch = "${{ github.event.inputs.architecture }}"
-            $matrixArch = "${{ matrix.arch }}"
-
-            if ($arch -eq "both" -or $arch -eq $matrixArch) {
-              $shouldBuild = $true
-            }
-          }
-
-          echo "should_build=$shouldBuild" >> $env:GITHUB_OUTPUT
-          Write-Host "Should build ${{ matrix.arch }}: $shouldBuild"
-
       - name: Enable Git long paths
-        if: steps.should_build.outputs.should_build == 'true'
         run: git config --system core.longpaths true
 
-      - name: Checkout this repository (for scripts)
-        if: steps.should_build.outputs.should_build == 'true'
+      - name: Checkout build repository
         uses: actions/checkout@v4
         with:
           path: build-scripts
 
       - name: Checkout Apache Hadoop source
-        if: steps.should_build.outputs.should_build == 'true'
         uses: actions/checkout@v4
         with:
           repository: apache/hadoop
-          ref: rel/release-${{ github.event.inputs.hadoop_version || '3.4.2' }}
+          ref: rel/release-${{ inputs.hadoop_version }}
           path: hadoop-src
 
       - name: Setup Java 8
-        if: steps.should_build.outputs.should_build == 'true'
         uses: actions/setup-java@v4
         with:
-          distribution: 'zulu'
+          distribution: zulu
           java-version: '8'
 
       - name: Cache Maven packages
-        if: steps.should_build.outputs.should_build == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ matrix.arch }}-${{ hashFiles('hadoop-src/**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-${{ matrix.arch }}-
-            ${{ runner.os }}-maven-
+          key: windows-x64-maven-${{ hashFiles('hadoop-src/**/pom.xml') }}
+          restore-keys: windows-x64-maven-
 
-      - name: Set environment variables
-        if: steps.should_build.outputs.should_build == 'true'
-        shell: pwsh
-        run: |
-          echo "HADOOP_VERSION=${{ github.event.inputs.hadoop_version || '3.4.2' }}" >> $env:GITHUB_ENV
-          echo "BUILD_ARCH=${{ matrix.arch }}" >> $env:GITHUB_ENV
-          echo "PLATFORM_NAME=${{ matrix.platform_name }}" >> $env:GITHUB_ENV
-
-          # Ensure Git Bash precedes system binaries so bash resolves correctly
-          $gitPaths = @(
-            'C:\Program Files\Git\usr\bin',
-            'C:\Program Files\Git\bin'
-          )
-          $pathEntries = $gitPaths + ($env:PATH -split ';')
-          $normalizedPath = ($pathEntries | Where-Object { $_ } | Select-Object -Unique) -join ';'
-          echo "PATH=$normalizedPath" >> $env:GITHUB_ENV
-      - name: 查看已安装的 MSVC 工具集版本
-        run: |
-          dir "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC\"
-        shell: cmd
-      - name: Configure MSVC environment
-        if: steps.should_build.outputs.should_build == 'true'
+      - name: Configure MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: ${{ matrix.arch }}
-          vsversion: 2022
-          toolset: 14.44.35207
-      - name: Patch winutils name conflict
-        if: steps.should_build.outputs.should_build == 'true'
+          arch: x64
+          vsversion: '2022'
+
+      - name: Set environment
         shell: pwsh
         run: |
-          Write-Host "========================================" -ForegroundColor Cyan
-          Write-Host "Patching Windows SDK symbol conflicts" -ForegroundColor Cyan
-          Write-Host "========================================" -ForegroundColor Cyan
+          "HADOOP_VERSION=${{ inputs.hadoop_version }}" >> $env:GITHUB_ENV
+          "BUILD_ARCH=x64" >> $env:GITHUB_ENV
 
+      - name: Patch Windows native sources
+        shell: pwsh
+        run: |
           $base = "hadoop-src\hadoop-common-project\hadoop-common\src\main\winutils"
 
-          # All files that need patching for GetFileInformationByName conflict
           $targets = @(
             "$base\include\winutils.h",
             "$base\libwinutils.c",
@@ -142,72 +71,34 @@ jobs:
             "$base\ls.c"
           )
 
-          $patchCount = 0
           foreach ($file in $targets) {
-            if (-not (Test-Path $file)) {
-              Write-Warning "Expected file not found: $file"
-              continue
-            }
+            if (Test-Path $file) {
+              $original = Get-Content -Raw $file
+              $patched = $original -replace 'GetFileInformationByName', 'HadoopGetFileInformationByName'
 
-            $original = Get-Content -Raw -Path $file
-            # Replace all instances of GetFileInformationByName with HadoopGetFileInformationByName
-            $patched = $original -replace 'GetFileInformationByName', 'HadoopGetFileInformationByName'
-
-            if ($original -ne $patched) {
-              Set-Content -Path $file -Value $patched -NoNewline -Encoding UTF8
-              Write-Host "✓ Patched $(Split-Path $file -Leaf) to avoid Windows SDK symbol conflict" -ForegroundColor Green
-              $patchCount++
-            } else {
-              Write-Host "- No changes needed for $(Split-Path $file -Leaf)" -ForegroundColor Gray
+              if ($original -ne $patched) {
+                Set-Content -Path $file -Value $patched -NoNewline -Encoding UTF8
+              }
             }
           }
 
-          Write-Host "`n✓ Total C/C++ files patched: $patchCount" -ForegroundColor Green
-
-          # Remove PlatformToolset to let MSBuild use default toolset
-          Write-Host "`nRemoving hardcoded PlatformToolset from project files..." -ForegroundColor Cyan
-          $vcxprojFiles = Get-ChildItem -Path $base -Filter *.vcxproj
-          $toolsetPatchCount = 0
-          foreach ($projFile in $vcxprojFiles) {
-            $content = Get-Content -Raw -Path $projFile.FullName
-
-            # Remove entire PlatformToolset element and its contents
-            $newContent = $content -replace '<PlatformToolset>.*?</PlatformToolset>', ''
-            $newContent = $newContent -replace '<PlatformToolset\s*/>', ''
-
-            if ($content -ne $newContent) {
-              Set-Content -Path $projFile.FullName -Value $newContent -NoNewline -Encoding UTF8
-              Write-Host "✓ Removed PlatformToolset from $($projFile.Name)" -ForegroundColor Green
-              $toolsetPatchCount++
+          Get-ChildItem -Path $base -Filter *.vcxproj -ErrorAction SilentlyContinue |
+            ForEach-Object {
+              $content = Get-Content -Raw $_.FullName
+              $content = $content -replace '<PlatformToolset>.*?</PlatformToolset>', ''
+              $content = $content -replace '<PlatformToolset\s*/>', ''
+              Set-Content -Path $_.FullName -Value $content -NoNewline -Encoding UTF8
             }
-          }
 
-          Write-Host "`n✓ Total project files patched: $toolsetPatchCount" -ForegroundColor Green
-
-      - name: Build Hadoop native libraries (${{ matrix.arch }})
-        if: steps.should_build.outputs.should_build == 'true'
+      - name: Build Hadoop native libraries
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host "========================================" -ForegroundColor Cyan
-          Write-Host "Building Hadoop $env:HADOOP_VERSION for ${env:BUILD_ARCH}" -ForegroundColor Cyan
-          Write-Host "========================================" -ForegroundColor Cyan
 
-          Push-Location "hadoop-src"
+          Push-Location hadoop-src
 
-          # Set Platform for CMake
-          if ($env:BUILD_ARCH -eq 'x86') {
-            $env:Platform = 'Win32'
-          } else {
-            $env:Platform = 'x64'
-          }
+          $env:Platform = 'x64'
 
-          Write-Host "`nMaven build starting..." -ForegroundColor Yellow
-          Write-Host "Platform: $env:Platform"
-          Write-Host "Architecture: $env:BUILD_ARCH`n"
-
-          # Build hadoop-common (includes winutils.exe and hadoop.dll)
-          # Note: Skipping hadoop-hdfs-native-client due to CMake toolchain issues
           mvn package `
             "-Pnative-win" `
             "-DskipTests" `
@@ -216,171 +107,62 @@ jobs:
             "-pl" ":hadoop-common,:hadoop-maven-plugins" `
             "-am"
 
-          $mvnExit = $LASTEXITCODE
+          $result = $LASTEXITCODE
           Pop-Location
 
-          if ($mvnExit -ne 0) {
-            Write-Host "`n✗ Build failed with exit code $mvnExit" -ForegroundColor Red
-            exit $mvnExit
+          if ($result -ne 0) {
+            throw "Hadoop native build failed: exit code $result"
           }
 
-          Write-Host "`n✓ Build completed successfully for ${env:BUILD_ARCH}" -ForegroundColor Green
-
-      - name: Collect artifacts (${{ matrix.arch }})
-        if: steps.should_build.outputs.should_build == 'true'
+      - name: Collect Windows DLL and EXE files
         shell: pwsh
         run: |
-          Write-Host "========================================" -ForegroundColor Cyan
-          Write-Host "Collecting build artifacts" -ForegroundColor Cyan
-          Write-Host "========================================" -ForegroundColor Cyan
+          $ErrorActionPreference = 'Stop'
 
-          $version = "${{ github.event.inputs.hadoop_version || '3.4.2' }}"
-          $arch = "${{ matrix.arch }}"
-          $outputDir = "hadoop-$version-windows-$arch"
+          $target = "hadoop-src\hadoop-common-project\hadoop-common\target"
+          $output = "hadoop-${{ inputs.hadoop_version }}-windows-x64"
 
-          New-Item -ItemType Directory -Force -Path $outputDir\bin | Out-Null
-          New-Item -ItemType Directory -Force -Path $outputDir\lib | Out-Null
+          New-Item -ItemType Directory -Force "$output\bin" | Out-Null
+          New-Item -ItemType Directory -Force "$output\lib" | Out-Null
 
-          # Source root is now hadoop-src instead of hadoop-$version-src
-          $sourceRoot = "hadoop-src"
+          if (-not (Test-Path $target)) {
+            throw "Hadoop target directory not found."
+          }
 
-          # Only collect from hadoop-common (winutils.exe, hadoop.dll, etc.)
-          $binSources = @(
-            Join-Path $sourceRoot "hadoop-common-project\hadoop-common\target\bin"
-          )
+          $files = Get-ChildItem -Path $target -Recurse -File |
+            Where-Object {
+              $_.Name -in @('hadoop.dll', 'winutils.exe')
+            }
 
-          $filesCopied = 0
-          foreach ($binSource in $binSources) {
-            if (Test-Path $binSource) {
-              Write-Host "Collecting from: $binSource" -ForegroundColor Yellow
+          foreach ($file in $files) {
+            if ($file.Name -eq 'hadoop.dll') {
+              Copy-Item $file.FullName "$output\bin\hadoop.dll" -Force
+            }
 
-              Get-ChildItem -Path $binSource -Filter *.exe -File -ErrorAction SilentlyContinue | ForEach-Object {
-                Copy-Item $_.FullName -Destination "$outputDir\bin\" -Force
-                Write-Host "  ✓ $($_.Name)" -ForegroundColor Green
-                $filesCopied++
-              }
-              Get-ChildItem -Path $binSource -Filter *.dll -File -ErrorAction SilentlyContinue | ForEach-Object {
-                Copy-Item $_.FullName -Destination "$outputDir\bin\" -Force
-                Write-Host "  ✓ $($_.Name)" -ForegroundColor Green
-                $filesCopied++
-              }
-              Get-ChildItem -Path $binSource -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.cmd', '.bat') } | ForEach-Object {
-                Copy-Item $_.FullName -Destination "$outputDir\bin\" -Force
-                Write-Host "  ✓ $($_.Name)" -ForegroundColor Green
-                $filesCopied++
-              }
+            if ($file.Name -eq 'winutils.exe') {
+              Copy-Item $file.FullName "$output\bin\winutils.exe" -Force
             }
           }
 
-          # Only collect from hadoop-common native libraries
-          $libSources = @(
-            (Join-Path $sourceRoot "hadoop-common-project\hadoop-common\target\native\bin"),
-            (Join-Path $sourceRoot "hadoop-common-project\hadoop-common\target\native")
-          )
-
-          foreach ($libSource in $libSources) {
-            if (Test-Path $libSource) {
-              Get-ChildItem -Path $libSource -Filter *.dll -File -ErrorAction SilentlyContinue | ForEach-Object {
-                $destFile = "$outputDir\lib\$($_.Name)"
-                if (-not (Test-Path $destFile)) {
-                  Copy-Item $_.FullName -Destination "$outputDir\lib\" -Force
-                  Write-Host "  ✓ $($_.Name) (lib)" -ForegroundColor Green
-                  $filesCopied++
-                }
-              }
-            }
+          if (-not (Test-Path "$output\bin\hadoop.dll")) {
+            throw "hadoop.dll was not generated. Build cannot be considered successful."
           }
 
-          Write-Host "`nTotal files collected: $filesCopied" -ForegroundColor Cyan
-
-          # List what was built
-          Write-Host "`nBuilt artifacts for $arch :" -ForegroundColor Cyan
-          Get-ChildItem -Recurse $outputDir | Format-Table -AutoSize
-
-          # Check file architecture using dumpbin (if available)
-          $hadoopDll = "$outputDir\bin\hadoop.dll"
-          if (Test-Path $hadoopDll) {
-            $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($dumpbin) {
-              Write-Host "`nVerifying architecture of hadoop.dll:" -ForegroundColor Yellow
-              & $dumpbin.FullName /headers $hadoopDll | Select-String "machine"
-            }
+          if (-not (Test-Path "$output\bin\winutils.exe")) {
+            throw "winutils.exe was not generated."
           }
 
-          # Create version info file
-          $buildDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC'
-          $buildInfo = "Hadoop Version: $version`n"
-          $buildInfo += "Build Date: $buildDate`n"
-          $buildInfo += "Architecture: $arch`n"
-          $buildInfo += "Platform: Windows $env:PLATFORM_NAME`n"
-          $buildInfo += "Built with: Visual Studio 2022`n"
-          $buildInfo += "Source: Apache Hadoop Git Repository`n"
-          $buildInfo += "`n"
-          $buildInfo += "IMPORTANT: This build is for $arch architecture only.`n"
-          $buildInfo += "Make sure your Java JVM matches this architecture ($arch).`n"
-          $buildInfo | Out-File "$outputDir\BUILD_INFO.txt"
+          @"
+          Hadoop Version: ${{ inputs.hadoop_version }}
+          Architecture: x64
+          Operating System: Windows
+          "@ | Out-File "$output\BUILD_INFO.txt"
 
-          Write-Host "`n✓ Artifacts collected successfully" -ForegroundColor Green
+          Get-ChildItem -Recurse $output
 
-      - name: Upload artifacts (${{ matrix.arch }})
-        if: steps.should_build.outputs.should_build == 'true'
+      - name: Upload Windows x64 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hadoop-${{ github.event.inputs.hadoop_version || '3.4.2' }}-windows-${{ matrix.arch }}
-          path: hadoop-${{ github.event.inputs.hadoop_version || '3.4.2' }}-windows-${{ matrix.arch }}/
-          retention-days: 90
-
-      - name: Create Release Archive (${{ matrix.arch }})
-        if: steps.should_build.outputs.should_build == 'true' && github.event_name == 'workflow_dispatch'
-        shell: pwsh
-        run: |
-          $version = "${{ github.event.inputs.hadoop_version || '3.4.2' }}"
-          $arch = "${{ matrix.arch }}"
-          $outputDir = "hadoop-$version-windows-$arch"
-          $archiveName = "$outputDir.zip"
-
-          Compress-Archive -Path "$outputDir\*" -DestinationPath $archiveName -Force
-          Write-Host "✓ Created release archive: $archiveName" -ForegroundColor Green
-
-      - name: Create Release (${{ matrix.arch }})
-        if: steps.should_build.outputs.should_build == 'true' && github.event_name == 'workflow_dispatch'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: hadoop-${{ github.event.inputs.hadoop_version || '3.4.2' }}-windows-${{ matrix.arch }}
-          name: Hadoop ${{ github.event.inputs.hadoop_version || '3.4.2' }} Windows Native Libraries (${{ matrix.arch }})
-          body: |
-            # Hadoop ${{ github.event.inputs.hadoop_version || '3.4.2' }} Windows Native Libraries (${{ matrix.arch }})
-
-            This release contains the native Windows libraries for Hadoop ${{ github.event.inputs.hadoop_version || '3.4.2' }}.
-
-            ## Architecture
-            **${{ matrix.arch }}** (${{ matrix.platform_name }})
-
-            ⚠️ **IMPORTANT**: Make sure your Java JVM architecture matches this build (${{ matrix.arch }}).
-
-            ## Contents
-            - `bin/`: Contains winutils.exe and DLL files
-            - `lib/`: Contains native library files (hadoop.dll, hdfs.dll, etc.)
-
-            ## Usage
-            1. Extract the archive
-            2. Set `HADOOP_HOME` to the extracted directory
-            3. Add `%HADOOP_HOME%\bin` to your PATH
-            4. Verify your Java is ${{ matrix.arch }}: `java -version` (should show "${{ matrix.arch }}" or "${{ matrix.platform_name }}")
-
-            ## Build Information
-            - Built with: Visual Studio 2022
-            - Platform: Windows ${{ matrix.platform_name }}
-            - Architecture: ${{ matrix.arch }}
-            - Build Date: ${{ github.event.repository.updated_at }}
-
-            ## Verification
-            After installation, verify with:
-            ```cmd
-            hadoop checknative -a
-            ```
-          files: hadoop-${{ github.event.inputs.hadoop_version || '3.4.2' }}-windows-${{ matrix.arch }}.zip
-          draft: false
-          prerelease: false
-          fail_on_unmatched_files: true
-          token: ${{ secrets.GITHUB_TOKEN }}
+          name: hadoop-${{ inputs.hadoop_version }}-windows-x64
+          path: hadoop-${{ inputs.hadoop_version }}-windows-x64/
+          retention-days: 30
